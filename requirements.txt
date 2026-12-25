@@ -1,2 +1,3 @@
-flask
-validators
+flask>=3.0
+requests>=2.31
+filelock>=3.13

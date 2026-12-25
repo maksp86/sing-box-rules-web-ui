@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}Connections · SingBox config editor{% endblock %}
+
+{% block content %}
+<div class="container-lg page-container" id="dashboard-root" data-page="dashboard">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+            <h1 class="h4 mb-0">Connections</h1>
+            <div class="small text-body-secondary" id="connections-subtitle">Loading…</div>
+        </div>
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="auto-refresh" checked>
+                <label class="form-check-label small" for="auto-refresh">Auto-refresh (5s)</label>
+            </div>
+            <button class="btn btn-sm btn-outline-light" id="refresh-connections-btn" type="button">
+                <i class="bi bi-arrow-repeat"></i> Refresh
+            </button>
+        </div>
+    </div>
+
+    <div id="clash-error" class="alert alert-danger d-none" role="alert"></div>
+
+    <div class="row g-2 mb-3" id="summary-cards"></div>
+
+    <section class="card bg-body-tertiary mb-4" id="suggestions-card">
+        <div class="card-header">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <i class="bi bi-lightbulb-fill text-warning"></i>
+                <span class="fw-semibold">Suggested exclusions</span>
+                <span class="badge text-bg-warning" id="suggestions-count">0</span>
+            </div>
+            <div class="small text-body-secondary" id="suggestions-desc"></div>
+        </div>
+        <div class="card-body p-0">
+            <div id="suggestions-empty" class="p-4 text-center text-body-secondary d-none">
+                No stalled direct connections found.
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0 d-none" id="suggestions-table">
+                    <thead>
+                        <tr class="small text-body-secondary">
+                            <th class="ps-3" style="width: 36px;">
+                                <input class="form-check-input" type="checkbox" id="select-all-checkbox"
+                                    aria-label="Select all suggestions">
+                            </th>
+                            <th>Host / IP</th>
+                            <th>Scope &amp; value to add</th>
+                            <th>Connections</th>
+                            <th>Open for</th>
+                            <th>↑ / ↓ traffic</th>
+                            <th class="text-end pe-3">Add</th>
+                        </tr>
+                    </thead>
+                    <tbody id="suggestions-body"></tbody>
+                </table>
+            </div>
+        </div>
+        <div class="card-footer d-flex flex-wrap gap-2 align-items-center justify-content-between"
+            id="suggestions-footer">
+            <div class="d-flex gap-3 align-items-center flex-wrap">
+                <button class="btn btn-sm btn-outline-light" id="select-all-suggestions" type="button">
+                    Select all
+                </button>
+                <span class="small text-body-secondary" id="selected-suggestions-count">0 selected</span>
+            </div>
+            <div class="d-flex gap-2 align-items-center flex-wrap">
+                <label class="small text-body-secondary mb-0" for="suggestion-target">Add to</label>
+                <select id="suggestion-target" class="form-select form-select-sm w-auto">
+                    <option value="exclude">Exclude (direct)</option>
+                    <option value="ruleset">Ruleset</option>
+                </select>
+                <div class="form-check mb-0">
+                    <input class="form-check-input" type="checkbox" id="close-after-add">
+                    <label class="form-check-label small" for="close-after-add">Close these connections</label>
+                </div>
+                <button class="btn btn-sm btn-success" id="add-selected-btn" type="button" disabled>
+                    <i class="bi bi-plus-lg"></i> Add selected
+                </button>
+            </div>
+        </div>
+    </section>
+
+    <section class="card bg-body-tertiary">
+        <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+                <span class="fw-semibold">Active connections</span>
+                <div class="btn-group btn-group-sm" role="group" id="conn-filters" aria-label="Connection filter">
+                    <button class="btn btn-outline-secondary active" data-filter="all" type="button">All</button>
+                    <button class="btn btn-outline-secondary" data-filter="direct" type="button">Direct</button>
+                    <button class="btn btn-outline-secondary" data-filter="stalled" type="button">Stalled</button>
+                    <button class="btn btn-outline-secondary" data-filter="proxied" type="button">Proxied</button>
+                </div>
+            </div>
+            <div class="input-group input-group-sm conn-search">
+                <span class="input-group-text"><i class="bi bi-search"></i></span>
+                <input id="conn-search" class="form-control" type="search" placeholder="Filter host, IP, rule…"
+                    aria-label="Filter connections">
+            </div>
+        </div>
+        <div class="card-body p-0">
+            <div id="connections-empty" class="p-4 text-center text-body-secondary d-none">
+                No connections.
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover table-sm align-middle mb-0 d-none" id="connections-table">
+                    <thead>
+                        <tr class="small text-body-secondary">
+                            <th class="ps-3">Host / destination</th>
+                            <th>State</th>
+                            <th>Chains</th>
+                            <th>Rule</th>
+                            <th>↑ / ↓ traffic</th>
+                            <th>Open for</th>
+                            <th class="text-end pe-3">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="connections-body"></tbody>
+                </table>
+            </div>
+            <div id="connections-footer" class="small text-body-secondary px-3 py-2 d-none"></div>
+        </div>
+    </section>
+</div>
+{% endblock %}

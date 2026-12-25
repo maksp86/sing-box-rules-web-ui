@@ -1,123 +1,417 @@
-from flask import Flask, render_template, request, redirect, url_for
-import validators
+"""Sing-box config editor web application."""
+
+from __future__ import annotations
+
 import os
-import json
-import re
-import datetime
-import pathlib
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
-DEFAULT_SCHEMA = {
-    "version": 2,
-    "rules": [
-        {"domain": [],
-         "domain_keyword": [],
-         "domain_regex": [],
-         "domain_suffix": [],
-         "ip_cidr": []}
-    ]
-}
+from flask import Flask, jsonify, redirect, render_template, request, url_for
 
-CONFIG_FILE = "ruleset.json"
+from autocomplete import build_suggestions
+from clash import ClashService
+from errors import AppError, NotFoundError, ValidationError
+from rules import SCOPE_META, SCOPES
+from settings import PERSISTED_FIELDS, SettingsManager, load_dotenv
+from singbox import (
+    apply_exclude_wiring,
+    build_exclude_snippet,
+    check_exclude_wiring,
+    reload_singbox,
+)
+from store import RuleSetStore
 
-config = {}
+CONFIG_NAMES = ("ruleset", "exclude")
+CONFIG_LABELS = {"ruleset": "Ruleset", "exclude": "Exclude → direct"}
 
-app = Flask(__name__)
+
+def _fmt_time(timestamp: float | None) -> str | None:
+    if timestamp is None:
+        return None
+    try:
+        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
-def validate_value(value, scope):
-    error = None
-    if scope == "domain":
-        if not validators.hostname(value, skip_ipv6_addr=True,
-                                   skip_ipv4_addr=True,
-                                   may_have_port=False):
-            error = {"error": "Not a valid domain name"}
-    elif scope == "domain_keyword":
-        if not validators.hostname(value, skip_ipv6_addr=True,
-                                   skip_ipv4_addr=True,
-                                   may_have_port=False):
-            error = {"error": "Not a valid domain keyword"}
-    elif scope == "domain_regex":
+class AppContext:
+    def __init__(
+        self,
+        base_dir: str | os.PathLike[str],
+        env: dict[str, str] | None = None,
+        settings_manager: SettingsManager | None = None,
+    ):
+        self.base_dir = Path(base_dir).resolve()
+        if settings_manager is None:
+            if env is None:
+                load_dotenv(self.base_dir / ".env")
+                settings_manager = SettingsManager(self.base_dir)
+            else:
+                settings_manager = SettingsManager(self.base_dir, env=env)
+        self.settings = settings_manager
+        settings = self.settings.get()
+        self.stores: dict[str, RuleSetStore] = {
+            "ruleset": RuleSetStore(settings.ruleset_file),
+            "exclude": RuleSetStore(settings.exclude_file),
+        }
+        self.clash = ClashService(
+            self.settings, self.stores["ruleset"], self.stores["exclude"]
+        )
+
+    def store(self, name: str) -> RuleSetStore:
+        if name not in self.stores:
+            raise NotFoundError(f"Unknown config '{name}'")
+        return self.stores[name]
+
+    def exclude_status(self) -> dict[str, Any]:
+        settings = self.settings.get()
+        return {
+            "wiring": check_exclude_wiring(
+                settings.singbox_config_path,
+                settings.exclude_file,
+                settings.exclude_rule_set_tag,
+                settings.direct_outbound_tag,
+            ),
+            "snippet": build_exclude_snippet(
+                settings.exclude_file,
+                settings.exclude_rule_set_tag,
+                settings.direct_outbound_tag,
+            ),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        settings = self.settings.get()
+        configs: dict[str, Any] = {}
+        for name in CONFIG_NAMES:
+            meta = self.store(name).read_with_meta()
+            configs[name] = {
+                "name": name,
+                "label": CONFIG_LABELS[name],
+                "fields": meta["fields"],
+                "exists": meta["exists"],
+                "updated": _fmt_time(meta["mtime"]),
+                "updated_ts": meta["mtime"],
+                "count": sum(len(values) for values in meta["fields"].values()),
+            }
+        status = self.exclude_status()
+        return {
+            "ok": True,
+            "scopes": SCOPE_META,
+            "configs": configs,
+            "settings": asdict(settings),
+            "exclude_wiring": status["wiring"],
+            "exclude_snippet": status["snippet"],
+        }
+
+
+def _rules_payload(store: RuleSetStore, **extra: Any) -> dict[str, Any]:
+    meta = store.read_with_meta()
+    payload: dict[str, Any] = {
+        "ok": True,
+        "fields": meta["fields"],
+        "updated": _fmt_time(meta["mtime"]),
+        "updated_ts": meta["mtime"],
+    }
+    payload.update(extra)
+    return payload
+
+
+def create_app(
+    base_dir: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+    settings_manager: SettingsManager | None = None,
+) -> Flask:
+    app_dir = Path(__file__).resolve().parent
+    base = Path(base_dir).resolve() if base_dir is not None else app_dir
+    ctx = AppContext(base, env=env, settings_manager=settings_manager)
+
+    app = Flask(
+        __name__,
+        template_folder=str(app_dir / "templates"),
+        static_folder=str(app_dir / "static"),
+    )
+    app.config["CTX"] = ctx
+    app.json.ensure_ascii = False
+
+    def get_ctx() -> AppContext:
+        return app.config["CTX"]
+
+    def payload() -> dict[str, Any]:
+        data = request.get_json(silent=True)
+        if isinstance(data, dict):
+            return data
+        return request.form.to_dict()
+
+    # ------------------------------------------------------------ errors
+    @app.errorhandler(AppError)
+    def handle_app_error(error: AppError):
+        if request.path.startswith("/api/") or request.is_json:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": error.message,
+                        "code": error.status_code,
+                    }
+                ),
+                error.status_code,
+            )
+        return redirect(url_for("index", error=error.message))
+
+    @app.errorhandler(404)
+    def handle_404(error):
+        if request.path.startswith("/api/"):
+            return jsonify({"ok": False, "error": "Not found", "code": 404}), 404
+        return error
+
+    @app.errorhandler(405)
+    def handle_405(error):
+        if request.path.startswith("/api/"):
+            return jsonify({"ok": False, "error": "Method not allowed", "code": 405}), 405
+        return error
+
+    # ------------------------------------------------------------- pages
+    @app.get("/healthz")
+    def healthz():
+        return jsonify({"ok": True})
+
+    @app.get("/")
+    def index():
+        snapshot = get_ctx().snapshot()
+        return render_template(
+            "index.html",
+            page="editor",
+            scopes=SCOPE_META,
+            update_time=snapshot["configs"]["ruleset"]["updated"] or "never",
+            error=request.args.get("error"),
+            error_type=request.args.get("error_type"),
+            lastvalue=request.args.get("lastvalue") or "",
+        )
+
+    @app.post("/")
+    def submit():
+        """Legacy no-JS form endpoint (also keeps the old redirect contract)."""
+
+        current = get_ctx()
+        config_name = request.form.get("config") or "ruleset"
+        scope = request.form.get("scope") or ""
+        action = request.form.get("action") or ""
+        raw_value = request.form.get("value") or ""
         try:
-            re.compile(value)
-        except re.error:
-            error = {"error": "Not a valid regex"}
-    elif scope == "domain_suffix":
-        if value[0] != '.' or not validators.hostname(value[1:],
-                                                      skip_ipv6_addr=True,
-                                                      skip_ipv4_addr=True,
-                                                      may_have_port=False):
-            error = {"error": "Not a valid domain suffix"}
-    elif scope == "ip_cidr":
-        if not validators.ipv4(value) and not validators.ipv6(value):
-            error = {"error": "Not a valid ip"}
-    return error
+            store = current.store(config_name)
+            if action == "save":
+                store.save()
+                return redirect(url_for("index", error="Saved", error_type="success"))
+            if scope not in SCOPES:
+                raise ValidationError("Unknown scope")
+            if action == "add":
+                normalized = store.add(scope, raw_value)
+                return redirect(url_for("index", lastvalue=normalized))
+            if action == "remove":
+                store.remove(scope, raw_value)
+                return redirect(url_for("index"))
+            raise ValidationError("Unknown action")
+        except AppError as error:
+            return redirect(
+                url_for("index", error=error.message, lastvalue=raw_value)
+            )
+
+    @app.get("/dashboard")
+    def dashboard():
+        return render_template("dashboard.html", page="dashboard")
+
+    @app.get("/settings")
+    def settings_page():
+        return render_template("settings.html", page="settings")
+
+    # ------------------------------------------------------------- state
+    @app.get("/api/state")
+    def api_state():
+        return jsonify(get_ctx().snapshot())
+
+    # ------------------------------------------------------------- rules
+    @app.post("/api/rules/<config_name>/add")
+    def api_rule_add(config_name: str):
+        current = get_ctx()
+        store = current.store(config_name)
+        data = payload()
+        scope = str(data.get("scope") or "")
+        if scope not in SCOPES:
+            raise ValidationError("Unknown scope")
+        value = data.get("value")
+        normalized = store.add(scope, "" if value is None else value)
+        return jsonify(_rules_payload(store, value=normalized, message="Added"))
+
+    @app.post("/api/rules/<config_name>/remove")
+    def api_rule_remove(config_name: str):
+        current = get_ctx()
+        store = current.store(config_name)
+        data = payload()
+        scope = str(data.get("scope") or "")
+        if scope not in SCOPES:
+            raise ValidationError("Unknown scope")
+        value = data.get("value")
+        removed = store.remove(scope, "" if value is None else value)
+        return jsonify(_rules_payload(store, value=removed, message="Removed"))
+
+    @app.post("/api/rules/<config_name>/save")
+    def api_rule_save(config_name: str):
+        store = get_ctx().store(config_name)
+        store.save()
+        return jsonify(_rules_payload(store, message="Saved"))
+
+    # ------------------------------------------------------ autocomplete
+    @app.get("/api/autocomplete")
+    def api_autocomplete():
+        current = get_ctx()
+        scope = request.args.get("scope") or ""
+        if scope not in SCOPES:
+            raise ValidationError("Unknown scope")
+        query = request.args.get("q") or ""
+        preferred = request.args.get("config") or ""
+        order = [preferred] + [name for name in CONFIG_NAMES if name != preferred]
+        existing: list[str] = []
+        for name in order:
+            if name not in current.stores:
+                continue
+            fields = current.store(name).read_fields()
+            existing.extend(str(value) for value in (fields.get(scope) or []))
+
+        if scope == "domain_regex":
+            observed = {"hosts": set(), "ips": set()}
+        else:
+            observed = current.clash.observed()
+        suggestions = build_suggestions(
+            scope,
+            query,
+            existing,
+            observed["hosts"],
+            observed["ips"],
+        )
+        return jsonify({"ok": True, "scope": scope, "suggestions": suggestions})
+
+    # ------------------------------------------------------- connections
+    @app.get("/api/connections")
+    def api_connections():
+        return jsonify(get_ctx().clash.overview())
+
+    @app.post("/api/connections/<path:connection_id>/close")
+    def api_connection_close(connection_id: str):
+        get_ctx().clash.close(connection_id)
+        return jsonify(
+            {"ok": True, "id": connection_id, "message": "Connection closed"}
+        )
+
+    @app.post("/api/suggestions/add")
+    def api_suggestions_add():
+        current = get_ctx()
+        data = payload()
+        target = str(data.get("target") or "exclude")
+        if target not in CONFIG_NAMES:
+            raise ValidationError("Unknown target config")
+        items = data.get("items")
+        if not isinstance(items, list) or not items:
+            raise ValidationError("No items to add")
+        close_ids = data.get("close_ids") or []
+        if not isinstance(close_ids, list):
+            raise ValidationError("close_ids must be a list")
+
+        prepared: list[tuple[str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValidationError("Invalid item")
+            scope = str(item.get("scope") or "")
+            if scope not in SCOPES:
+                raise ValidationError("Unknown scope")
+            value = item.get("value")
+            prepared.append((scope, "" if value is None else str(value)))
+
+        store = current.store(target)
+        result = store.add_many(prepared)
+
+        closed: list[str] = []
+        close_errors: list[dict[str, str]] = []
+        for connection_id in close_ids[:1000]:
+            cid = str(connection_id)
+            try:
+                current.clash.close(cid)
+                closed.append(cid)
+            except AppError as error:
+                close_errors.append({"id": cid, "error": error.message})
+
+        return jsonify(
+            _rules_payload(
+                store,
+                added=result["added"],
+                skipped=result["skipped"],
+                closed=closed,
+                close_errors=close_errors,
+            )
+        )
+
+    # ---------------------------------------------------------- exclude
+    @app.get("/api/exclude/status")
+    def api_exclude_status():
+        status = get_ctx().exclude_status()
+        return jsonify(
+            {"ok": True, "wiring": status["wiring"], "snippet": status["snippet"]}
+        )
+
+    @app.post("/api/exclude/apply")
+    def api_exclude_apply():
+        current = get_ctx()
+        settings = current.settings.get()
+        if not settings.singbox_config_path:
+            raise ValidationError(
+                "sing-box config path is not set. Configure it in Settings first."
+            )
+        result = apply_exclude_wiring(
+            settings.singbox_config_path,
+            settings.exclude_file,
+            settings.exclude_rule_set_tag,
+            settings.direct_outbound_tag,
+        )
+        result["ok"] = True
+        return jsonify(result)
+
+    # --------------------------------------------------------- settings
+    @app.get("/api/settings")
+    def api_settings_get():
+        settings = get_ctx().settings.get()
+        return jsonify({"ok": True, "settings": asdict(settings)})
+
+    @app.post("/api/settings")
+    def api_settings_update():
+        current = get_ctx()
+        data = payload()
+        patch = {key: data[key] for key in PERSISTED_FIELDS if key in data}
+        if not patch:
+            raise ValidationError("No settings to update")
+        settings = current.settings.update(patch)
+        status = current.exclude_status()
+        return jsonify(
+            {
+                "ok": True,
+                "settings": asdict(settings),
+                "exclude_wiring": status["wiring"],
+                "exclude_snippet": status["snippet"],
+            }
+        )
+
+    # ----------------------------------------------------------- reload
+    @app.post("/api/reload")
+    def api_reload():
+        settings = get_ctx().settings.get()
+        return jsonify(reload_singbox(settings.reload_command))
+
+    return app
 
 
-@app.route('/', methods=['POST'])
-def submit():
-    global config
-    scope = request.form['scope']
-    action = request.form['action']
-
-    error = None
-    lastvalue = None
-
-    if action == "save":
-        with open(CONFIG_FILE, "w", encoding="utf-8") as file:
-            json.dump(config, file)
-        error = {"error": "Saved",
-                 "error_type": "success"}
-    else:
-        value = request.form['value']
-        target = config["rules"][0][scope]
-        if action == "remove":
-            if value in target:
-                target.remove(value)
-                lastvalue = value
-            else:
-                error = {"error": "Not exist"}
-        elif action == "add":
-            value = request.form['value']
-            if len(value) == 0:
-                error = {"error": "Empty value"}
-            else:
-                error = validate_value(value, scope)
-                if not error:
-                    if value not in target:
-                        target.append(value)
-                    else:
-                        error = {"error": "Already exists"}
-    if error:
-        return redirect(url_for('.index', **error, lastvalue=lastvalue))
-    else:
-        return redirect(url_for('.index', lastvalue=lastvalue))
-
-
-@app.route("/")
-def index():
-    global config
-    if os.path.exists(CONFIG_FILE):
-        modify_date = int(pathlib.Path(CONFIG_FILE).stat().st_mtime)
-    else:
-        modify_date = 0
-    return render_template('index.html',
-                           fields=config["rules"][0],
-                           update_time=datetime.datetime.fromtimestamp(
-                               modify_date),
-                           lastvalue=request.args.get("lastvalue"),
-                           error=request.args.get("error"),
-                           error_type=request.args.get("error_type"))
-
-
-@app.before_request
-def create_tables():
-    app.before_request_funcs[None].remove(create_tables)
-    global config
-    if os.path.exists(CONFIG_FILE):
-        config = json.load(open(CONFIG_FILE, 'r', encoding="utf-8"))
-    else:
-        config = dict.copy(DEFAULT_SCHEMA)
+app = create_app()
 
 
 if __name__ == "__main__":
-    app.run()
+    settings = app.config["CTX"].settings.get()
+    app.run(host=settings.host, port=settings.port, debug=settings.debug, threaded=True)
