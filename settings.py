@@ -41,6 +41,7 @@ class Settings:
     direct_outbound_tag: str = "direct"
     stalled_min_age: int = 60
     stalled_max_bytes: int = 1024
+    dashboard_url: str = ""
     host: str = "127.0.0.1"
     port: int = 5000
     debug: bool = False
@@ -125,6 +126,13 @@ class SettingsManager:
         env = self.env
         ruleset_file = _env_first(env, "RULESET_FILE", default="ruleset.json")
         exclude_file = _env_first(env, "EXCLUDE_FILE", default="exclude.json")
+        dashboard_url = _env_first(env, "DASHBOARD_URL", "DASHBOARD_HREF", default="").strip()
+        if dashboard_url:
+            parsed_dashboard = urlparse(dashboard_url)
+            if parsed_dashboard.scheme and parsed_dashboard.scheme not in ("http", "https"):
+                raise ValidationError(
+                    "DASHBOARD_URL must be an http(s) URL or a relative path"
+                )
         return Settings(
             clash_api_url=_env_first(
                 env, "SINGBOX_CLASH_API_URL", "CLASH_API_URL", default="http://127.0.0.1:9090"
@@ -138,6 +146,7 @@ class SettingsManager:
             direct_outbound_tag=_env_first(env, "SINGBOX_DIRECT_TAG", default="direct"),
             stalled_min_age=_env_int(env, "STALLED_MIN_AGE", 60),
             stalled_max_bytes=_env_int(env, "STALLED_MAX_BYTES", 1024),
+            dashboard_url=dashboard_url,
             host=_env_first(env, "HOST", default="127.0.0.1"),
             port=_env_int(env, "PORT", 5000),
             debug=_env_bool(env, "FLASK_DEBUG", "DEBUG", default=False),

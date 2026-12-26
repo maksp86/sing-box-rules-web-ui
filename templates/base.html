@@ -35,6 +35,13 @@
                             <span id="nav-suggestion-badge" class="badge text-bg-warning ms-1 d-none">0</span>
                         </a>
                     </li>
+                    {% if dashboard_url %}
+                    <li class="nav-item">
+                        <a class="nav-link" href="{{ dashboard_url }}" target="_blank" rel="noopener noreferrer">
+                            <i class="bi bi-box-arrow-up-right me-1"></i>Dashboard
+                        </a>
+                    </li>
+                    {% endif %}
                     <li class="nav-item">
                         <a class="nav-link {{ 'active' if page == 'settings' else '' }}" href="/settings">
                             <i class="bi bi-gear me-1"></i>Settings

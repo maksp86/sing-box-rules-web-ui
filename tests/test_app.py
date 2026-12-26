@@ -4,6 +4,8 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
+
 from conftest import make_connection
 
 
@@ -12,9 +14,36 @@ def test_pages_render(app_bundle):
     for path in ("/", "/dashboard", "/settings", "/healthz"):
         response = client.get(path)
         assert response.status_code == 200, path
-    assert b"Rule editor" in client.get("/").data
+    editor_html = client.get("/").data
+    assert b"Rule editor" in editor_html
+    # Dashboard button takes its href from DASHBOARD_URL
+    assert b'href="http://dash.example/ui/"' in editor_html
     assert b"Suggested exclusions" in client.get("/dashboard").data
     assert b"Clash API URL" in client.get("/settings").data
+
+
+def test_dashboard_url_hidden_when_not_set(tmp_path, fake_clash):
+    from app import create_app
+
+    env = {
+        "SINGBOX_CLASH_API_URL": fake_clash.url,
+        "RULESET_FILE": str(tmp_path / "ruleset.json"),
+        "EXCLUDE_FILE": str(tmp_path / "exclude.json"),
+    }
+    client = create_app(base_dir=tmp_path, env=env).test_client()
+    assert client.get("/").status_code == 200
+    assert b"box-arrow-up-right" not in client.get("/").data
+
+    # Relative hrefs are allowed, unsafe schemes are rejected.
+    env["DASHBOARD_URL"] = "dashboard"
+    client = create_app(base_dir=tmp_path, env=env).test_client()
+    assert b'href="dashboard"' in client.get("/").data
+
+    from errors import ValidationError
+
+    env["DASHBOARD_URL"] = "javascript:alert(1)"
+    with pytest.raises(ValidationError):
+        create_app(base_dir=tmp_path, env=env)
 
 
 def test_state_initial(app_bundle):
@@ -143,13 +172,23 @@ def test_connections_and_suggestions_flow(app_bundle):
 
     res = client.get("/api/connections").get_json()
     assert res["ok"] is True and res["connected"] is True
-    assert res["counts"] == {"total": 7, "direct": 6, "stalled": 5, "suggestions": 2}
+    assert res["counts"] == {
+        "total": 7,
+        "direct": 6,
+        "stalled": 5,
+        "suggestions": 3,
+        "suggestion_variants": 1,
+    }
     values = {item["value"]: item for item in res["suggestions"]}
-    assert set(values) == {"stalled.example.com", "203.0.113.9/32"}
+    assert set(values) == {"stalled.example.com", "203.0.113.9/32", ".example.com"}
     assert values["stalled.example.com"]["count"] == 2
     assert sorted(values["stalled.example.com"]["connection_ids"]) == ["c1", "c2"]
     assert values["stalled.example.com"]["scope"] == "domain"
     assert values["203.0.113.9/32"]["scope"] == "ip_cidr"
+    assert values[".example.com"]["kind"] == "suffix_variant"
+    assert values[".example.com"]["scope"] == "domain_suffix"
+    assert values[".example.com"]["count"] == 2
+    assert values[".example.com"]["hosts"] == ["stalled.example.com"]
 
     by_id = {conn["id"]: conn for conn in res["connections"]}
     assert by_id["c3"]["covered_by"] == "exclude"
@@ -360,7 +399,7 @@ def test_settings_update_and_thresholds(app_bundle):
         make_connection("c2", host="old.example.com", age=120),
     ]
     before = client.get("/api/connections").get_json()
-    assert [s["value"] for s in before["suggestions"]] == ["old.example.com"]
+    assert {s["value"] for s in before["suggestions"]} == {"old.example.com", ".example.com"}
 
     updated = client.post("/api/settings", json={"stalled_min_age": "20", "stalled_max_bytes": "0"})
     assert updated.status_code == 200
@@ -370,7 +409,14 @@ def test_settings_update_and_thresholds(app_bundle):
 
     after = client.get("/api/connections").get_json()
     assert after["thresholds"]["min_age"] == 20
-    assert {s["value"] for s in after["suggestions"]} == {"young.example.com", "old.example.com"}
+    assert {s["value"] for s in after["suggestions"]} == {
+        "young.example.com",
+        "old.example.com",
+        ".example.com",
+    }
+    suffix_row = next(s for s in after["suggestions"] if s["value"] == ".example.com")
+    assert suffix_row["count"] == 2
+    assert sorted(suffix_row["hosts"]) == ["old.example.com", "young.example.com"]
 
     for payload in (
         {"clash_api_url": "ftp://bad"},
@@ -404,3 +450,103 @@ def test_reload_command(app_bundle):
     assert failed["ok"] is False
     assert failed["returncode"] == 3
     assert "exit code 3" in failed["message"]
+
+
+def test_overlaps_in_state_and_mutation_responses(app_bundle):
+    client = app_bundle["client"]
+    client.post("/api/rules/exclude/add", json={"scope": "domain_suffix", "value": "example.com"})
+    added = client.post(
+        "/api/rules/ruleset/add", json={"scope": "domain", "value": "a.example.com"}
+    ).get_json()
+    assert added["overlaps"]["ruleset"]["domain"]["a.example.com"] == {
+        "type": "covered",
+        "by_scope": "domain_suffix",
+        "by_value": ".example.com",
+    }
+    assert added["overlaps"]["exclude"] == {}
+
+    state = client.get("/api/state").get_json()
+    assert state["overlaps"]["ruleset"]["domain"]["a.example.com"]["type"] == "covered"
+
+    # Exact duplicate: both sides are highlighted, exact takes precedence.
+    dup = client.post(
+        "/api/rules/exclude/add", json={"scope": "domain", "value": "a.example.com"}
+    ).get_json()
+    assert dup["overlaps"]["ruleset"]["domain"]["a.example.com"]["type"] == "exact"
+    assert dup["overlaps"]["exclude"]["domain"]["a.example.com"]["type"] == "exact"
+
+    removed = client.post(
+        "/api/rules/ruleset/remove", json={"scope": "domain", "value": "a.example.com"}
+    ).get_json()
+    assert removed["overlaps"] == {"ruleset": {}, "exclude": {}}
+
+    # Exclude entries are highlighted too when the ruleset covers them.
+    client.post("/api/rules/ruleset/add", json={"scope": "domain_suffix", "value": "example.com"})
+    client.post("/api/rules/ruleset/add", json={"scope": "ip_cidr", "value": "10.0.0.0/8"})
+    client.post("/api/rules/exclude/add", json={"scope": "ip_cidr", "value": "10.1.2.0/24"})
+    state = client.get("/api/state").get_json()
+    assert state["overlaps"]["exclude"]["domain_suffix"][".example.com"]["type"] == "exact"
+    assert state["overlaps"]["exclude"]["ip_cidr"]["10.1.2.0/24"] == {
+        "type": "covered",
+        "by_scope": "ip_cidr",
+        "by_value": "10.0.0.0/8",
+    }
+
+
+def test_close_all_stalled(app_bundle):
+    client = app_bundle["client"]
+    fake = app_bundle["fake_clash"]
+    fake.connections = [
+        make_connection("c1", host="one.example.com", age=300),
+        make_connection("c2", host="", ip="203.0.113.8", age=200),
+        make_connection("c3", host="active.example.com", age=5),
+        make_connection("c4", host="proxied.example.com", age=300, chains=("proxy", "node")),
+    ]
+    res = client.post("/api/connections/close-stalled").get_json()
+    assert res["ok"] is True
+    assert res["stalled"] == 2
+    assert sorted(res["closed"]) == ["c1", "c2"]
+    assert res["errors"] == []
+    assert sorted(fake.closed) == ["c1", "c2"]
+
+    fake.connections = [make_connection("c3", host="active.example.com", age=5)]
+    fake.closed.clear()
+    none = client.post("/api/connections/close-stalled").get_json()
+    assert none["ok"] is True
+    assert none["stalled"] == 0
+    assert none["closed"] == []
+    assert "No stalled" in none["message"]
+    assert fake.closed == []
+
+
+def test_suffix_variant_grouping_and_add(app_bundle):
+    client = app_bundle["client"]
+    fake = app_bundle["fake_clash"]
+    fake.connections = [
+        make_connection("c1", host="a.example.co.uk", age=300),
+        make_connection("c2", host="b.example.co.uk", age=200),
+    ]
+    res = client.get("/api/connections").get_json()
+    variants = [s for s in res["suggestions"] if s["kind"] == "suffix_variant"]
+    assert [v["value"] for v in variants] == [".example.co.uk"]
+    variant = variants[0]
+    assert variant["scope"] == "domain_suffix"
+    assert variant["count"] == 2
+    assert sorted(variant["hosts"]) == ["a.example.co.uk", "b.example.co.uk"]
+    assert sorted(variant["connection_ids"]) == ["c1", "c2"]
+
+    added = client.post(
+        "/api/suggestions/add",
+        json={
+            "target": "exclude",
+            "items": [{"scope": variant["scope"], "value": variant["value"]}],
+            "close_ids": variant["connection_ids"],
+        },
+    ).get_json()
+    assert added["added"] == [{"scope": "domain_suffix", "value": ".example.co.uk"}]
+    assert sorted(added["closed"]) == ["c1", "c2"]
+    assert ".example.co.uk" in added["fields"]["domain_suffix"]
+
+    # Once excluded, neither exact rows nor suffix variants remain.
+    after = client.get("/api/connections").get_json()
+    assert after["suggestions"] == []

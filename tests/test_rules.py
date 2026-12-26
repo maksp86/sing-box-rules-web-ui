@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 
 from errors import ValidationError
-from rules import find_matching_rule, normalize_value
+from rules import (
+    compute_overlaps,
+    find_matching_rule,
+    normalize_value,
+    registrable_suffix,
+)
 
 
 @pytest.mark.parametrize(
@@ -75,3 +80,76 @@ def test_find_matching_rule_domains():
 def test_find_matching_rule_ignores_broken_entries():
     fields = {"domain_regex": ["(bad"], "ip_cidr": ["nope"], "domain_suffix": [""]}
     assert find_matching_rule(fields, "example.com", "1.1.1.1") is None
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("www.example.com", ".example.com"),
+        ("a.b.example.com", ".example.com"),
+        ("example.com", ".example.com"),
+        ("www.example.co.uk", ".example.co.uk"),
+        ("deep.sub.example.co.jp", ".example.co.jp"),
+        ("cdn.example.com.au", ".example.com.au"),
+        ("localhost", None),
+        ("1.2.3.4", None),
+        ("", None),
+    ],
+)
+def test_registrable_suffix(host, expected):
+    assert registrable_suffix(host) == expected
+
+
+def test_compute_overlaps_exact_and_covered():
+    ruleset = {
+        "domain": ["a.example.com", "same.example", "not-covered.example"],
+        "domain_suffix": [".sub.example.net", ".example.org"],
+        "domain_keyword": ["ads"],
+        "domain_regex": [r"^x\."],
+        "ip_cidr": ["10.0.0.0/24", "192.168.1.0/24"],
+    }
+    exclude = {
+        "domain": ["same.example"],
+        "domain_suffix": [".example.com", ".example.net"],
+        "domain_keyword": ["ad"],
+        "domain_regex": [],
+        "ip_cidr": ["10.0.0.0/8"],
+    }
+    overlaps = compute_overlaps(ruleset, exclude)
+    rs = overlaps["ruleset"]
+    assert rs["domain"]["same.example"] == {
+        "type": "exact",
+        "by_scope": "domain",
+        "by_value": "same.example",
+    }
+    assert rs["domain"]["a.example.com"] == {
+        "type": "covered",
+        "by_scope": "domain_suffix",
+        "by_value": ".example.com",
+    }
+    assert "not-covered.example" not in rs["domain"]
+    assert rs["domain_suffix"][".sub.example.net"]["type"] == "covered"
+    assert rs["domain_suffix"][".sub.example.net"]["by_value"] == ".example.net"
+    assert ".example.org" not in rs["domain_suffix"]
+    assert rs["domain_keyword"]["ads"] == {
+        "type": "covered",
+        "by_scope": "domain_keyword",
+        "by_value": "ad",
+    }
+    assert rs["ip_cidr"]["10.0.0.0/24"] == {
+        "type": "covered",
+        "by_scope": "ip_cidr",
+        "by_value": "10.0.0.0/8",
+    }
+    assert "192.168.1.0/24" not in rs["ip_cidr"]
+    # In the other direction only the exact duplicate is flagged.
+    ex = overlaps["exclude"]
+    assert ex["domain"]["same.example"]["type"] == "exact"
+    assert ".example.com" not in ex.get("domain_suffix", {})
+    assert "ad" not in ex.get("domain_keyword", {})
+    assert "10.0.0.0/8" not in ex.get("ip_cidr", {})
+
+
+def test_compute_overlaps_empty():
+    assert compute_overlaps({}, {}) == {"ruleset": {}, "exclude": {}}
+    assert compute_overlaps(None, None) == {"ruleset": {}, "exclude": {}}

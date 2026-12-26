@@ -13,7 +13,7 @@ from flask import Flask, jsonify, redirect, render_template, request, url_for
 from autocomplete import build_suggestions
 from clash import ClashService
 from errors import AppError, NotFoundError, ValidationError
-from rules import SCOPE_META, SCOPES
+from rules import SCOPE_META, SCOPES, compute_overlaps
 from settings import PERSISTED_FIELDS, SettingsManager, load_dotenv
 from singbox import (
     apply_exclude_wiring,
@@ -84,8 +84,10 @@ class AppContext:
     def snapshot(self) -> dict[str, Any]:
         settings = self.settings.get()
         configs: dict[str, Any] = {}
+        all_fields: dict[str, dict[str, Any]] = {}
         for name in CONFIG_NAMES:
             meta = self.store(name).read_with_meta()
+            all_fields[name] = meta["fields"]
             configs[name] = {
                 "name": name,
                 "label": CONFIG_LABELS[name],
@@ -101,18 +103,24 @@ class AppContext:
             "scopes": SCOPE_META,
             "configs": configs,
             "settings": asdict(settings),
+            "overlaps": compute_overlaps(all_fields["ruleset"], all_fields["exclude"]),
             "exclude_wiring": status["wiring"],
             "exclude_snippet": status["snippet"],
         }
 
 
-def _rules_payload(store: RuleSetStore, **extra: Any) -> dict[str, Any]:
+def _rules_payload(ctx: AppContext, store: RuleSetStore, **extra: Any) -> dict[str, Any]:
     meta = store.read_with_meta()
+    overlaps = compute_overlaps(
+        ctx.stores["ruleset"].read_fields(),
+        ctx.stores["exclude"].read_fields(),
+    )
     payload: dict[str, Any] = {
         "ok": True,
         "fields": meta["fields"],
         "updated": _fmt_time(meta["mtime"]),
         "updated_ts": meta["mtime"],
+        "overlaps": overlaps,
     }
     payload.update(extra)
     return payload
@@ -137,6 +145,10 @@ def create_app(
 
     def get_ctx() -> AppContext:
         return app.config["CTX"]
+
+    @app.context_processor
+    def inject_globals():
+        return {"dashboard_url": get_ctx().settings.get().dashboard_url}
 
     def payload() -> dict[str, Any]:
         data = request.get_json(silent=True)
@@ -242,7 +254,7 @@ def create_app(
             raise ValidationError("Unknown scope")
         value = data.get("value")
         normalized = store.add(scope, "" if value is None else value)
-        return jsonify(_rules_payload(store, value=normalized, message="Added"))
+        return jsonify(_rules_payload(current, store, value=normalized, message="Added"))
 
     @app.post("/api/rules/<config_name>/remove")
     def api_rule_remove(config_name: str):
@@ -254,13 +266,14 @@ def create_app(
             raise ValidationError("Unknown scope")
         value = data.get("value")
         removed = store.remove(scope, "" if value is None else value)
-        return jsonify(_rules_payload(store, value=removed, message="Removed"))
+        return jsonify(_rules_payload(current, store, value=removed, message="Removed"))
 
     @app.post("/api/rules/<config_name>/save")
     def api_rule_save(config_name: str):
-        store = get_ctx().store(config_name)
+        current = get_ctx()
+        store = current.store(config_name)
         store.save()
-        return jsonify(_rules_payload(store, message="Saved"))
+        return jsonify(_rules_payload(current, store, message="Saved"))
 
     # ------------------------------------------------------ autocomplete
     @app.get("/api/autocomplete")
@@ -297,6 +310,17 @@ def create_app(
     def api_connections():
         return jsonify(get_ctx().clash.overview())
 
+    @app.post("/api/connections/close-stalled")
+    def api_connections_close_stalled():
+        result = get_ctx().clash.close_stalled()
+        closed_count = len(result["closed"])
+        if result["stalled"] == 0:
+            message = "No stalled connections to close"
+        else:
+            message = f"Closed {closed_count} of {result['stalled']} stalled connection(s)"
+        result.update({"ok": True, "message": message})
+        return jsonify(result)
+
     @app.post("/api/connections/<path:connection_id>/close")
     def api_connection_close(connection_id: str):
         get_ctx().clash.close(connection_id)
@@ -331,18 +355,12 @@ def create_app(
         store = current.store(target)
         result = store.add_many(prepared)
 
-        closed: list[str] = []
-        close_errors: list[dict[str, str]] = []
-        for connection_id in close_ids[:1000]:
-            cid = str(connection_id)
-            try:
-                current.clash.close(cid)
-                closed.append(cid)
-            except AppError as error:
-                close_errors.append({"id": cid, "error": error.message})
+        close_ids = [str(connection_id) for connection_id in close_ids[:1000]]
+        closed, close_errors = current.clash.close_many(close_ids)
 
         return jsonify(
             _rules_payload(
+                current,
                 store,
                 added=result["added"],
                 skipped=result["skipped"],

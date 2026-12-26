@@ -134,7 +134,15 @@
             config: 'ruleset',
             scope: 'domain',
             filter: '',
+            sort: 'default',
+            overlapsOnly: false,
         };
+        try {
+            const savedSort = window.localStorage.getItem('sb-editor-sort');
+            if (savedSort === 'asc' || savedSort === 'desc' || savedSort === 'default') {
+                state.sort = savedSort;
+            }
+        } catch (err) { /* localStorage may be unavailable */ }
 
         const SCOPE_DESCRIPTIONS = {
             domain: 'Exact domain match.',
@@ -173,6 +181,15 @@
             return state.data.configs[state.config].fields || {};
         }
 
+        function currentOverlapMap() {
+            const overlaps = (state.data && state.data.overlaps) || {};
+            return ((overlaps[state.config] || {})[state.scope]) || {};
+        }
+
+        function compareValues(a, b) {
+            return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+        }
+
         function renderConfigSwitch() {
             $$('#config-switch [data-config]').forEach((btn) => {
                 const active = btn.dataset.config === state.config;
@@ -205,25 +222,59 @@
             const input = $('#add_input');
             input.placeholder = meta.placeholder || '';
             input.classList.toggle('is-invalid', false);
+
+            const overlapCount = Object.keys(currentOverlapMap()).length;
+            const wrap = $('#overlap-filter-wrap');
+            const checkbox = $('#only-overlaps');
+            $('#overlap-count').textContent = overlapCount;
+            wrap.classList.toggle('d-none', overlapCount === 0);
+            if (overlapCount === 0) state.overlapsOnly = false;
+            checkbox.checked = state.overlapsOnly;
+            $('#sort-select').value = state.sort;
         }
 
         function renderList() {
-            const values = currentFields()[state.scope] || [];
+            const allValues = currentFields()[state.scope] || [];
+            const overlapMap = currentOverlapMap();
             const query = state.filter.trim().toLowerCase();
-            const filtered = query ? values.filter((value) => String(value).toLowerCase().includes(query)) : values;
+            let values = allValues.slice();
+            if (query) {
+                values = values.filter((value) => String(value).toLowerCase().includes(query));
+            }
+            if (state.overlapsOnly) {
+                values = values.filter((value) => Boolean(overlapMap[value]));
+            }
+            if (state.sort === 'asc') values.sort(compareValues);
+            else if (state.sort === 'desc') values.sort((a, b) => compareValues(b, a));
+
             const container = $('#rules-list');
-            if (!filtered.length) {
-                container.innerHTML = `<div class="text-center text-body-secondary py-4">${query ? 'No entries match the filter.' : 'Empty — add a value using the field below.'}</div>`;
+            if (!values.length) {
+                let emptyText = 'Empty — add a value using the field below.';
+                if (query || state.overlapsOnly) emptyText = 'No entries match the filter.';
+                container.innerHTML = `<div class="text-center text-body-secondary py-4">${emptyText}</div>`;
                 return;
             }
-            container.innerHTML = filtered.map((value) => `
-                <div class="rule-row d-flex align-items-center gap-2 px-2 py-1 border-bottom">
+            const otherLabel = state.config === 'ruleset' ? 'Exclude' : 'Ruleset';
+            container.innerHTML = values.map((value) => {
+                const overlap = overlapMap[value];
+                let badge = '';
+                if (overlap) {
+                    if (overlap.type === 'exact') {
+                        badge = `<span class="badge text-bg-warning overlap-badge" title="Same entry exists in ${otherLabel}">in ${otherLabel}</span>`;
+                    } else {
+                        badge = `<span class="badge text-bg-warning overlap-badge" title="Covered by ${otherLabel} rule (${esc(overlap.by_scope)}: ${esc(overlap.by_value)})">covered by ${otherLabel}: ${esc(overlap.by_value)}</span>`;
+                    }
+                }
+                return `
+                <div class="rule-row ${overlap ? 'rule-row-overlap' : ''} d-flex align-items-center gap-2 px-2 py-1 border-bottom">
                     <code class="rule-value flex-grow-1 text-break">${esc(value)}</code>
+                    ${badge}
                     <button class="btn btn-sm btn-outline-danger rule-remove" type="button"
                         data-value="${esc(value)}" title="Remove ${esc(value)}" aria-label="Remove ${esc(value)}">
                         <i class="bi bi-trash3"></i>
                     </button>
-                </div>`).join('');
+                </div>`;
+            }).join('');
         }
 
         function renderExcludeBanner() {
@@ -271,6 +322,7 @@
             config.updated = res.updated;
             config.updated_ts = res.updated_ts;
             config.count = Object.values(res.fields).reduce((sum, list) => sum + list.length, 0);
+            if (res.overlaps) state.data.overlaps = res.overlaps;
         }
 
         async function loadState() {
@@ -422,6 +474,7 @@
             if (!btn) return;
             state.scope = btn.dataset.scope;
             state.filter = '';
+            state.overlapsOnly = false;
             $('#filter-input').value = '';
             acInput.value = '';
             hideAutocomplete();
@@ -434,6 +487,7 @@
             if (!btn) return;
             state.config = btn.dataset.config;
             state.filter = '';
+            state.overlapsOnly = false;
             $('#filter-input').value = '';
             acInput.value = '';
             hideAutocomplete();
@@ -443,6 +497,19 @@
 
         $('#filter-input').addEventListener('input', (event) => {
             state.filter = event.target.value;
+            renderList();
+        });
+
+        $('#only-overlaps').addEventListener('change', (event) => {
+            state.overlapsOnly = event.target.checked;
+            renderList();
+        });
+
+        $('#sort-select').addEventListener('change', (event) => {
+            state.sort = event.target.value;
+            try {
+                window.localStorage.setItem('sb-editor-sort', state.sort);
+            } catch (err) { /* ignore */ }
             renderList();
         });
 
@@ -549,6 +616,7 @@
             edits: new Map(),
             loading: false,
             timer: null,
+            suggestionSort: 'recommended',
         };
         const AUTO_REFRESH_MS = 5000;
         const MAX_CONNECTION_ROWS = 400;
@@ -565,18 +633,41 @@
         }
 
         function suggestionPrimary(suggestion) {
+            if (suggestion.kind === 'suffix_variant') return suggestion.value;
             const sample = suggestion.sample || {};
             return sample.host || suggestion.value;
         }
 
         function suggestionDestinations(suggestion) {
             const parts = [];
+            const sample = suggestion.sample || {};
+            if (suggestion.kind === 'suffix_variant') {
+                const hosts = suggestion.hosts || [];
+                if (hosts.length) {
+                    const shownHosts = hosts.slice(0, 3).join(', ');
+                    parts.push(`hosts: ${shownHosts}${hosts.length > 3 ? ` +${hosts.length - 3} more` : ''}`);
+                }
+            }
             const dests = suggestion.destinations || [];
             if (dests.length) parts.push(dests.slice(0, 3).join(', '));
             if (dests.length > 3) parts.push(`+${dests.length - 3} more`);
-            const sample = suggestion.sample || {};
             if (sample.rule) parts.push(`rule: ${sample.rule}${sample.rule_payload ? ' ' + sample.rule_payload : ''}`);
             return parts.join(' · ');
+        }
+
+        function sortedSuggestions() {
+            const list = ((state.data && state.data.suggestions) || []).slice();
+            const mode = state.suggestionSort || 'recommended';
+            if (mode === 'age') {
+                list.sort((a, b) => b.age - a.age || b.count - a.count);
+            } else if (mode === 'count') {
+                list.sort((a, b) => b.count - a.count || b.age - a.age);
+            } else if (mode === 'traffic') {
+                list.sort((a, b) => ((b.upload + b.download) - (a.upload + a.download)) || b.age - a.age);
+            } else if (mode === 'name') {
+                list.sort((a, b) => a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' }));
+            }
+            return list;
         }
 
         function currentSuggestionValues(suggestion) {
@@ -630,6 +721,13 @@
             }
             $('#summary-cards').innerHTML = html;
 
+            const stalledCount = counts.stalled || 0;
+            const closeStalledBtn = $('#close-stalled-btn');
+            if (closeStalledBtn) {
+                $('#close-stalled-count').textContent = stalledCount;
+                closeStalledBtn.disabled = stalledCount === 0 || !data.connected;
+            }
+
             const badge = $('#nav-suggestion-badge');
             if (badge) {
                 const count = counts.suggestions || 0;
@@ -671,8 +769,9 @@
         }
 
         function renderSuggestions() {
-            const suggestions = (state.data && state.data.suggestions) || [];
-            $('#suggestions-count').textContent = suggestions.length;
+            const allSuggestions = (state.data && state.data.suggestions) || [];
+            const suggestions = sortedSuggestions();
+            $('#suggestions-count').textContent = allSuggestions.length;
             const table = $('#suggestions-table');
             const empty = $('#suggestions-empty');
             const tbody = $('#suggestions-body');
@@ -689,13 +788,17 @@
                 const key = keyOf(suggestion);
                 const current = currentSuggestionValues(suggestion);
                 const checked = state.selected.has(key);
+                const isVariant = suggestion.kind === 'suffix_variant';
+                const kindBadge = isVariant
+                    ? ' <span class="badge text-bg-info align-middle" title="Alternative: one suffix rule covers all subdomains in this group">suffix</span>'
+                    : '';
                 return `<tr data-key="${esc(key)}">
                     <td class="ps-3">
                         <input class="form-check-input suggestion-check" type="checkbox" ${checked ? 'checked' : ''}
                             aria-label="Select ${esc(current.value)}">
                     </td>
                     <td>
-                        <div class="fw-semibold text-break">${esc(suggestionPrimary(suggestion))}</div>
+                        <div class="fw-semibold text-break">${esc(suggestionPrimary(suggestion))}${kindBadge}</div>
                         <div class="small text-body-secondary text-break">${esc(suggestionDestinations(suggestion))}</div>
                     </td>
                     <td>
@@ -1020,6 +1123,29 @@
         });
 
         // ---------------- controls
+        $('#suggestion-sort').addEventListener('change', (event) => {
+            state.suggestionSort = event.target.value;
+            renderSuggestions();
+        });
+        $('#close-stalled-btn').addEventListener('click', async (event) => {
+            const stalled = (state.data && state.data.counts && state.data.counts.stalled) || 0;
+            if (!stalled) return;
+            const ok = window.confirm(`Close ${stalled} stalled direct connection(s)?`);
+            if (!ok) return;
+            const btn = event.currentTarget;
+            btn.disabled = true;
+            try {
+                const res = await api('/api/connections/close-stalled', { method: 'POST' });
+                toast(res.message || `Closed ${(res.closed || []).length} stalled connection(s)`, res.errors && res.errors.length ? 'warning' : 'success');
+                if (res.errors && res.errors.length) {
+                    toast(`${res.errors.length} connection(s) could not be closed`, 'warning', 6000);
+                }
+                await load();
+            } catch (err) {
+                toast('Failed to close stalled connections: ' + err.message, 'danger', 7000);
+                btn.disabled = false;
+            }
+        });
         $('#refresh-connections-btn').addEventListener('click', () => load());
         $('#auto-refresh').addEventListener('change', (event) => {
             if (event.target.checked) startAutoRefresh();

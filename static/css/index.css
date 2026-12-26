@@ -36,6 +36,18 @@ body {
     background-color: rgba(255, 255, 255, 0.04);
 }
 
+.rule-row-overlap {
+    border-left: 3px solid var(--bs-warning) !important;
+    background-color: rgba(255, 193, 7, 0.08);
+}
+
+.overlap-badge {
+    max-width: 55%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .rule-value {
     font-size: 0.9rem;
     color: var(--bs-code-color);

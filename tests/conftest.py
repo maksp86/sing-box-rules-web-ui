@@ -165,6 +165,7 @@ def app_bundle(tmp_path, fake_clash):
         "STALLED_MAX_BYTES": "1024",
         "RULESET_FILE": str(tmp_path / "ruleset.json"),
         "EXCLUDE_FILE": str(tmp_path / "exclude.json"),
+        "DASHBOARD_URL": "http://dash.example/ui/",
     }
     application = create_app(base_dir=tmp_path, env=env)
     application.config["TESTING"] = True

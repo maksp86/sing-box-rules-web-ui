@@ -6,6 +6,7 @@ import ipaddress
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -13,7 +14,7 @@ from urllib.parse import quote
 import requests
 
 from errors import ClashAPIError, ValidationError
-from rules import find_matching_rule, normalize_value
+from rules import find_matching_rule, normalize_value, registrable_suffix
 
 RFC3339_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:?\d{2})?$"
@@ -180,6 +181,7 @@ def analyze_connections(
 
     connections: list[dict[str, Any]] = []
     groups: dict[tuple[str, str], dict[str, Any]] = {}
+    suffix_groups: dict[str, dict[str, Any]] = {}
 
     for item in raw_connections:
         if not isinstance(item, dict):
@@ -268,6 +270,8 @@ def analyze_connections(
             group = groups[key] = {
                 "scope": candidate["scope"],
                 "value": candidate["value"],
+                "kind": "exact",
+                "hosts": [],
                 "count": 0,
                 "age": 0,
                 "upload": 0,
@@ -293,17 +297,64 @@ def analyze_connections(
             group["connection_ids"].append(connection_id)
         if destination and destination not in group["destinations"] and len(group["destinations"]) < 10:
             group["destinations"].append(destination)
+        if domain_host and domain_host not in group["hosts"] and len(group["hosts"]) < 20:
+            group["hosts"].append(domain_host)
+
+        # Always offer the registrable suffix as an alternative, even for a
+        # single stalled host. Hosts sharing a suffix are aggregated together.
+        if candidate["scope"] == "domain" and domain_host:
+            suffix = registrable_suffix(domain_host)
+            if suffix:
+                suffix_group = suffix_groups.get(suffix)
+                if suffix_group is None:
+                    suffix_group = suffix_groups[suffix] = {
+                        "scope": "domain_suffix",
+                        "value": suffix,
+                        "kind": "suffix_variant",
+                        "hosts": [],
+                        "count": 0,
+                        "age": 0,
+                        "upload": 0,
+                        "download": 0,
+                        "connection_ids": [],
+                        "destinations": [],
+                        "sample": {
+                            "host": display_host,
+                            "destination_ip": dest_ip,
+                            "destination_port": dest_port,
+                            "network": network,
+                            "chains": chains,
+                            "rule": rule,
+                            "rule_payload": rule_payload,
+                            "process_path": process_path,
+                        },
+                    }
+                suffix_group["count"] += 1
+                suffix_group["age"] = max(suffix_group["age"], age)
+                suffix_group["upload"] += upload
+                suffix_group["download"] += download
+                if connection_id:
+                    suffix_group["connection_ids"].append(connection_id)
+                if destination and destination not in suffix_group["destinations"] and len(suffix_group["destinations"]) < 10:
+                    suffix_group["destinations"].append(destination)
+                if domain_host not in suffix_group["hosts"] and len(suffix_group["hosts"]) < 20:
+                    suffix_group["hosts"].append(domain_host)
 
     connections.sort(key=lambda conn: (-conn["age"], conn["host"]))
-    suggestions = sorted(
+    exact_suggestions = sorted(
         groups.values(), key=lambda s: (-s["age"], -s["count"], s["value"])
     )
+    suffix_suggestions = sorted(
+        suffix_groups.values(), key=lambda s: (-s["age"], -s["count"], s["value"])
+    )
+    suggestions = exact_suggestions + suffix_suggestions
 
     counts = {
         "total": len(connections),
         "direct": sum(1 for conn in connections if conn["is_direct"]),
         "stalled": sum(1 for conn in connections if conn["is_stalled"]),
         "suggestions": len(suggestions),
+        "suggestion_variants": len(suffix_suggestions),
     }
     return {"connections": connections, "suggestions": suggestions, "counts": counts}
 
@@ -393,6 +444,47 @@ class ClashService:
     def close(self, connection_id: str) -> None:
         settings = self.settings.get()
         self._client(settings).close_connection(connection_id)
+
+    def close_many(self, connection_ids: list[str]) -> tuple[list[str], list[dict[str, str]]]:
+        """Close several connections concurrently; returns ``(closed, errors)``."""
+
+        unique_ids = list(dict.fromkeys(str(cid) for cid in connection_ids if str(cid).strip()))
+        if not unique_ids:
+            return [], []
+        settings = self.settings.get()
+
+        def close_one(cid: str) -> tuple[str, str | None]:
+            try:
+                self._client(settings).close_connection(cid)
+                return cid, None
+            except (ClashAPIError, ValidationError) as exc:
+                return cid, exc.message
+
+        closed: list[str] = []
+        errors: list[dict[str, str]] = []
+        with ThreadPoolExecutor(max_workers=min(8, len(unique_ids))) as pool:
+            for cid, error in pool.map(close_one, unique_ids):
+                if error:
+                    errors.append({"id": cid, "error": error})
+                else:
+                    closed.append(cid)
+        return closed, errors
+
+    def close_stalled(self) -> dict[str, Any]:
+        """Close every currently stalled direct connection."""
+
+        overview = self.overview()
+        if not overview.get("connected"):
+            raise ClashAPIError(overview.get("error") or "Clash API is not reachable")
+        stalled_ids = [
+            conn["id"]
+            for conn in overview.get("connections") or []
+            if conn.get("is_stalled") and conn.get("id")
+        ]
+        if not stalled_ids:
+            return {"stalled": 0, "closed": [], "errors": []}
+        closed, errors = self.close_many(stalled_ids)
+        return {"stalled": len(stalled_ids), "closed": closed, "errors": errors}
 
     def observed(self, max_age: float = 3.0) -> dict[str, set[str]]:
         """Return recently observed hosts/IPs for autocomplete (cached briefly)."""

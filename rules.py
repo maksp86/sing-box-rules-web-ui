@@ -11,6 +11,8 @@ import ipaddress
 import re
 from typing import Any
 
+import tldextract
+
 from errors import ValidationError
 
 SCOPES: tuple[str, ...] = (
@@ -60,6 +62,32 @@ SCOPE_PLACEHOLDERS: dict[str, str] = {item["name"]: item["placeholder"] for item
 MAX_VALUE_LENGTH = 512
 LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 RE2_UNSUPPORTED_RE = re.compile(r"\(\?[=!<]|\\[1-9]")
+
+# Bundled Public Suffix List snapshot; suffix_list_urls=() disables network
+# updates so lookups are offline and deterministic.
+_PSL_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
+
+
+def registrable_suffix(host: str) -> str | None:
+    """Return a ``.suffix`` suggestion for a hostname (``.example.com``).
+
+    Uses the Public Suffix List (tldextract), so ``www.example.co.uk`` gives
+    ``.example.co.uk``.  Returns ``None`` for single-label hosts / IPs.
+    """
+
+    labels = str(host or "").strip().lower().rstrip(".").split(".")
+    if len(labels) < 2 or any(not label for label in labels):
+        return None
+    try:
+        extracted = _PSL_EXTRACTOR(host)
+    except Exception:  # noqa: BLE001 - malformed host should never crash analysis
+        return None
+    if not extracted.domain or not extracted.suffix:
+        return None
+    registered = f"{extracted.domain}.{extracted.suffix}"
+    if "." not in registered:
+        return None
+    return "." + registered
 
 
 def new_ruleset() -> dict[str, Any]:
@@ -230,3 +258,126 @@ def find_matching_rule(
                 return ("ip_cidr", value)
 
     return None
+
+
+def entry_covered_by(
+    other_fields: dict[str, Any] | None,
+    scope: str,
+    value: str,
+) -> tuple[str, str] | None:
+    """Return the rule in ``other_fields`` that makes ``(scope, value)`` redundant.
+
+    Only semantic containment is checked (an exact duplicate is also covered).
+    Regex entries are only considered for exact duplicates.
+    """
+
+    if not isinstance(other_fields, dict) or not isinstance(value, str):
+        return None
+
+    if scope == "domain":
+        return find_matching_rule(other_fields, host=value)
+
+    if scope == "domain_suffix":
+        bare = value.strip().lower().rstrip(".").lstrip(".")
+        if not bare:
+            return None
+        for candidate in other_fields.get("domain_suffix") or []:
+            if not isinstance(candidate, str):
+                continue
+            other = candidate.strip().lower().rstrip(".").lstrip(".")
+            if other and (bare == other or bare.endswith("." + other)):
+                return ("domain_suffix", candidate)
+        for candidate in other_fields.get("domain_keyword") or []:
+            if not isinstance(candidate, str):
+                continue
+            keyword = candidate.strip().lower()
+            if keyword and keyword in bare:
+                return ("domain_keyword", candidate)
+        for candidate in other_fields.get("domain_regex") or []:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            try:
+                if re.search(candidate, bare, re.IGNORECASE) and re.search(
+                    candidate, "x." + bare, re.IGNORECASE
+                ):
+                    return ("domain_regex", candidate)
+            except re.error:
+                continue
+        return None
+
+    if scope == "domain_keyword":
+        keyword = value.strip().lower()
+        if not keyword:
+            return None
+        for candidate in other_fields.get("domain_keyword") or []:
+            if not isinstance(candidate, str):
+                continue
+            other = candidate.strip().lower()
+            if other and other in keyword:
+                return ("domain_keyword", candidate)
+        return None
+
+    if scope == "ip_cidr":
+        try:
+            network = ipaddress.ip_network(value.strip(), strict=False)
+        except ValueError:
+            return None
+        for candidate in other_fields.get("ip_cidr") or []:
+            if not isinstance(candidate, str):
+                continue
+            try:
+                other = ipaddress.ip_network(candidate.strip(), strict=False)
+            except ValueError:
+                continue
+            if other.version == network.version and network.subnet_of(other):
+                return ("ip_cidr", candidate)
+        return None
+
+    return None
+
+
+def compute_overlaps(
+    ruleset_fields: dict[str, Any] | None,
+    exclude_fields: dict[str, Any] | None,
+) -> dict[str, dict[str, dict[str, dict[str, str]]]]:
+    """Map entries in each config that are duplicated/covered by the other one.
+
+    Result shape: ``{"ruleset": {scope: {value: {"type": "exact"|"covered",
+    "by_scope": ..., "by_value": ...}}}, "exclude": {...}}``.
+    """
+
+    def overlaps_for(
+        own_fields: dict[str, Any] | None,
+        other_fields: dict[str, Any] | None,
+    ) -> dict[str, dict[str, dict[str, str]]]:
+        result: dict[str, dict[str, dict[str, str]]] = {}
+        if not isinstance(own_fields, dict):
+            return result
+        for scope in SCOPES:
+            mapping: dict[str, dict[str, str]] = {}
+            other_entries = (other_fields or {}).get(scope) or []
+            for value in own_fields.get(scope) or []:
+                if not isinstance(value, str):
+                    continue
+                if value in other_entries:
+                    mapping[value] = {
+                        "type": "exact",
+                        "by_scope": scope,
+                        "by_value": value,
+                    }
+                    continue
+                covered = entry_covered_by(other_fields, scope, value)
+                if covered:
+                    mapping[value] = {
+                        "type": "covered",
+                        "by_scope": covered[0],
+                        "by_value": covered[1],
+                    }
+            if mapping:
+                result[scope] = mapping
+        return result
+
+    return {
+        "ruleset": overlaps_for(ruleset_fields, exclude_fields),
+        "exclude": overlaps_for(exclude_fields, ruleset_fields),
+    }

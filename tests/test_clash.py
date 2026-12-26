@@ -81,12 +81,28 @@ def test_analyze_connections_stalled_and_suggestions():
     suggestions = {item["value"]: item for item in result["suggestions"]}
     # c1 + c2 aggregate into one domain suggestion
     assert suggestions["stalled.example.com"]["scope"] == "domain"
+    assert suggestions["stalled.example.com"]["kind"] == "exact"
     assert suggestions["stalled.example.com"]["count"] == 2
     assert suggestions["stalled.example.com"]["age"] == 300
     assert suggestions["stalled.example.com"]["upload"] == 10
     assert suggestions["stalled.example.com"]["download"] == 100
     assert sorted(suggestions["stalled.example.com"]["connection_ids"]) == ["c1", "c2"]
-    # IP-only connection becomes an ip_cidr /32 suggestion
+    # Suffix variants are always offered, even for a single stalled host, and
+    # aggregate all uncovered stalled hosts sharing the registrable suffix.
+    suffix_variant = suggestions[".example.com"]
+    assert suffix_variant["scope"] == "domain_suffix"
+    assert suffix_variant["kind"] == "suffix_variant"
+    assert suffix_variant["count"] == 3
+    assert sorted(suffix_variant["connection_ids"]) == ["c1", "c2", "c9"]
+    assert sorted(suffix_variant["hosts"]) == ["edge.example.com", "stalled.example.com"]
+    assert suffix_variant["age"] == 300
+    assert suffix_variant["upload"] == 1034
+    assert suffix_variant["download"] == 100
+    single_variant = suggestions[".example.net"]
+    assert single_variant["kind"] == "suffix_variant"
+    assert single_variant["count"] == 1
+    assert single_variant["hosts"] == ["sniffed.example.net"]
+    # IP-only connection becomes an ip_cidr /32 suggestion (no suffix variant)
     assert suggestions["203.0.113.7/32"]["scope"] == "ip_cidr"
     # sniffHost is used when host is empty
     assert "sniffed.example.net" in suggestions
@@ -101,9 +117,10 @@ def test_analyze_connections_stalled_and_suggestions():
         "total": 10,
         "direct": 9,
         "stalled": 6,
-        "suggestions": 4,
+        "suggestions": 6,
+        "suggestion_variants": 2,
     }
-    # sorted by age descending
+    # sorted by age descending within exact suggestions
     assert result["suggestions"][0]["value"] == "203.0.113.7/32"
 
 
@@ -121,6 +138,7 @@ def test_analyze_ruleset_covered_is_not_suggested():
     )
     assert result["suggestions"] == []
     assert result["connections"][0]["covered_by"] == "ruleset"
+    assert result["counts"]["suggestion_variants"] == 0
 
 
 def test_analyze_handles_bad_payloads():
