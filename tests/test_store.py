@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 import pytest
 
 from errors import ConflictError, NotFoundError, ValidationError
+from settings import SettingsManager
 from store import RuleSetStore
 
 
@@ -114,3 +116,23 @@ def test_add_many_deduplicates(tmp_path):
     again = store.add_many([("domain", "a.example")])
     assert again["added"] == []
     assert again["skipped"][0]["reason"] == "exists"
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_locks_work_in_forked_child(tmp_path):
+    """A pre-forked worker (gunicorn/uWSGI) must be able to mutate files."""
+
+    store = RuleSetStore(tmp_path / "ruleset-exclude.json")
+    manager = SettingsManager(tmp_path, env={})
+    pid = os.fork()
+    if pid == 0:
+        try:
+            store.add("domain", "child.example")
+            manager.update({"stalled_min_age": 120})
+        except BaseException:  # noqa: BLE001 - report failure through exit code
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    assert store.read_fields()["domain"] == ["child.example"]
+    assert SettingsManager(tmp_path, env={}).get().stalled_min_age == 120

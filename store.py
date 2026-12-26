@@ -28,9 +28,20 @@ class RuleSetStore:
     def __init__(self, path: str | os.PathLike[str], lock_timeout: float = 15.0):
         self.path = Path(path)
         self._thread_lock = threading.RLock()
-        self._file_lock = FileLock(str(self.path) + ".lock", timeout=lock_timeout)
+        self._lock_path = str(self.path) + ".lock"
+        self._lock_timeout = lock_timeout
         self._cache: dict[str, Any] | None = None
         self._cache_sig: tuple[int, int] | None = None
+
+    def _file_lock(self) -> FileLock:
+        """Create a lock object for the current call.
+
+        ``filelock`` binds a lock instance to the process that created it and
+        refuses to use it in a forked child (e.g. a pre-forked WSGI worker),
+        so lock objects must never be cached on long-lived instances.
+        """
+
+        return FileLock(self._lock_path, timeout=self._lock_timeout)
 
     # ------------------------------------------------------------------ io
     def _stat_sig(self) -> tuple[int, int] | None:
@@ -115,7 +126,7 @@ class RuleSetStore:
     def _mutate(self, fn: Callable[[dict[str, Any]], T]) -> T:
         with self._thread_lock:
             try:
-                with self._file_lock:
+                with self._file_lock():
                     # Always re-read under the file lock so changes made by
                     # another process since our last read are not lost.
                     data = copy.deepcopy(self._load_locked(force=True))

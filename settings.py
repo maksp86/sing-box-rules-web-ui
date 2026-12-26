@@ -118,8 +118,14 @@ class SettingsManager:
         if not self.settings_file.is_absolute():
             self.settings_file = (self.base_dir / self.settings_file).resolve()
         self._lock = threading.RLock()
-        self._file_lock = FileLock(str(self.settings_file) + ".lock", timeout=15)
+        self._lock_path = str(self.settings_file) + ".lock"
+        self._lock_timeout = 15.0
         self._settings = self._load()
+
+    def _file_lock(self) -> FileLock:
+        """Create a lock object for the current call (never reuse across fork)."""
+
+        return FileLock(self._lock_path, timeout=self._lock_timeout)
 
     # --------------------------------------------------------------- loading
     def _env_defaults(self) -> Settings:
@@ -244,7 +250,7 @@ class SettingsManager:
             raise ValidationError("Settings payload must be an object")
         with self._lock:
             try:
-                with self._file_lock:
+                with self._file_lock():
                     unknown = [key for key in patch if key not in PERSISTED_FIELDS]
                     if unknown:
                         raise ValidationError(f"Unknown setting(s): {', '.join(sorted(unknown))}")
