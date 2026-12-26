@@ -824,19 +824,26 @@
         }
 
         function excludeActionHtml(conn) {
+            if (!conn.candidate) return '';
+            const candidate = conn.candidate;
+            const parts = [];
             if (conn.covered_by === 'exclude') {
-                return `<span class="badge text-bg-success" title="Already covered by exclude config">excluded</span> `;
+                parts.push('<span class="badge text-bg-success" title="Already covered by exclude config">excluded</span>');
+            } else {
+                parts.push(`<button class="btn btn-sm btn-outline-success conn-add" type="button"
+                    data-target="exclude" data-scope="${esc(candidate.scope)}" data-value="${esc(candidate.value)}"
+                    title="Add ${esc(candidate.value)} to Exclude (direct)">
+                    <i class="bi bi-shield-plus"></i><span class="d-none d-xl-inline ms-1">Exclude</span></button>`);
+                if (conn.covered_by === 'ruleset') {
+                    parts.push('<span class="badge text-bg-info" title="Already covered by ruleset">in ruleset</span>');
+                } else {
+                    parts.push(`<button class="btn btn-sm btn-outline-primary conn-add" type="button"
+                        data-target="ruleset" data-scope="${esc(candidate.scope)}" data-value="${esc(candidate.value)}"
+                        title="Add ${esc(candidate.value)} to Ruleset (proxied)">
+                        <i class="bi bi-broadcast"></i><span class="d-none d-xl-inline ms-1">Proxy</span></button>`);
+                }
             }
-            if (conn.covered_by === 'ruleset') {
-                return `<span class="badge text-bg-info" title="Already covered by ruleset">in ruleset</span> `;
-            }
-            if (conn.candidate) {
-                return `<button class="btn btn-sm btn-outline-success conn-exclude" type="button"
-                    data-scope="${esc(conn.candidate.scope)}" data-value="${esc(conn.candidate.value)}"
-                    title="Add ${esc(conn.candidate.value)} to Exclude (direct)">
-                    <i class="bi bi-shield-plus"></i><span class="d-none d-xl-inline ms-1">Exclude</span></button> `;
-            }
-            return '';
+            return parts.join(' ') + ' ';
         }
 
         function renderConnections() {
@@ -1084,25 +1091,28 @@
         });
 
         $('#connections-body').addEventListener('click', async (event) => {
-            const excludeBtn = event.target.closest('.conn-exclude');
-            if (excludeBtn) {
-                const scope = excludeBtn.dataset.scope;
-                const value = excludeBtn.dataset.value;
-                excludeBtn.disabled = true;
+            const addBtn = event.target.closest('.conn-add');
+            if (addBtn) {
+                const target = addBtn.dataset.target === 'ruleset' ? 'ruleset' : 'exclude';
+                const targetLabel = target === 'exclude' ? 'Exclude (direct)' : 'Ruleset (proxied)';
+                const scope = addBtn.dataset.scope;
+                const value = addBtn.dataset.value;
+                addBtn.disabled = true;
                 try {
-                    const res = await api('/api/rules/exclude/add', {
+                    const res = await api(`/api/rules/${target}/add`, {
                         method: 'POST',
                         body: { scope, value },
                     });
-                    toast(`Added ${res.value} to Exclude (direct)`, 'success', 3000);
+                    toast(`Added ${res.value} to ${targetLabel}`, 'success', 3000);
+                    toast('Reload sing-box to apply the change.', 'info', 4000);
                     await load();
                 } catch (err) {
                     if (err.status === 409) {
-                        toast(`${value} is already in Exclude`, 'warning', 3000);
+                        toast(`${value} is already in ${targetLabel}`, 'warning', 3000);
                         await load();
                     } else {
                         toast(err.message, 'danger', 6000);
-                        excludeBtn.disabled = false;
+                        addBtn.disabled = false;
                     }
                 }
                 return;
