@@ -603,9 +603,9 @@
         loadState().catch((err) => toast('Failed to load state: ' + err.message, 'danger', 8000));
     }
 
-    // ---------------------------------------------------------- dashboard
-    function initDashboard() {
-        const root = $('#dashboard-root');
+    // --------------------------------------------------------- connections
+    function initConnections() {
+        const root = $('#connections-root');
         if (!root) return;
 
         const state = {
@@ -1220,7 +1220,7 @@
     document.addEventListener('DOMContentLoaded', () => {
         initReloadButton();
         initEditor();
-        initDashboard();
+        initConnections();
         initSettings();
     });
 })();

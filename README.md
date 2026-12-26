@@ -18,8 +18,9 @@
   `{"rule_set": ["exclude-direct"], "outbound": "direct"}`. Перед изменением
   создаётся резервная копия `<config>.bak`. Также можно скопировать готовый
   сниппет и вставить вручную.
-- **Clash API.** Страница «Connections» получает `/connections` из
-  `experimental.clash_api` sing-box (с поддержкой `secret`).
+- **Clash API.** Страница «Connections» (`/connections`) получает `/connections` из
+  `experimental.clash_api` sing-box (с поддержкой `secret`). Путь `/dashboard`
+  приложением не занимается — его можно отдать nginx под yacd.
 - **Поиск «зависших» direct-соединений.** Соединение считается зависшим, если
   оно идёт через direct-outbound, открыто дольше `STALLED_MIN_AGE` секунд и
   передало не больше `STALLED_MAX_BYTES` байт (↑ + ↓). Такие соединения

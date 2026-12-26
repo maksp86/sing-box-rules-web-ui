@@ -11,14 +11,17 @@ from conftest import make_connection
 
 def test_pages_render(app_bundle):
     client = app_bundle["client"]
-    for path in ("/", "/dashboard", "/settings", "/healthz"):
+    for path in ("/", "/connections", "/settings", "/healthz"):
         response = client.get(path)
         assert response.status_code == 200, path
     editor_html = client.get("/").data
     assert b"Rule editor" in editor_html
+    assert b'href="/connections"' in editor_html
+    # /dashboard is not served by the app (reserved for yacd behind nginx)
+    assert client.get("/dashboard").status_code == 404
     # Dashboard button takes its href from DASHBOARD_URL
     assert b'href="http://dash.example/ui/"' in editor_html
-    assert b"Suggested exclusions" in client.get("/dashboard").data
+    assert b"Suggested exclusions" in client.get("/connections").data
     assert b"Clash API URL" in client.get("/settings").data
 
 
@@ -35,9 +38,9 @@ def test_dashboard_url_hidden_when_not_set(tmp_path, fake_clash):
     assert b"box-arrow-up-right" not in client.get("/").data
 
     # Relative hrefs are allowed, unsafe schemes are rejected.
-    env["DASHBOARD_URL"] = "dashboard"
+    env["DASHBOARD_URL"] = "yacd"
     client = create_app(base_dir=tmp_path, env=env).test_client()
-    assert b'href="dashboard"' in client.get("/").data
+    assert b'href="yacd"' in client.get("/").data
 
     from errors import ValidationError
 

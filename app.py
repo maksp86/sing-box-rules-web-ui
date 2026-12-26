@@ -230,9 +230,9 @@ def create_app(
                 url_for("index", error=error.message, lastvalue=raw_value)
             )
 
-    @app.get("/dashboard")
-    def dashboard():
-        return render_template("dashboard.html", page="dashboard")
+    @app.get("/connections")
+    def connections():
+        return render_template("connections.html", page="connections")
 
     @app.get("/settings")
     def settings_page():
