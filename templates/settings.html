@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}Settings · SingBox config editor{% endblock %}
+
+{% block content %}
+<div class="container-lg page-container" id="settings-root">
+    <div class="d-flex align-items-center gap-2 mb-3">
+        <h1 class="h4 mb-0">Settings</h1>
+        <span class="small text-body-secondary">Saved to <code>settings.json</code> and applied immediately.</span>
+    </div>
+
+    <form id="settings-form" class="card bg-body-tertiary">
+        <div class="card-body">
+            <h2 class="h6 text-uppercase text-body-secondary">Clash API</h2>
+            <div class="row g-3 mb-4">
+                <div class="col-md-6">
+                    <label class="form-label" for="set-clash_api_url">Clash API URL</label>
+                    <input class="form-control" id="set-clash_api_url" name="clash_api_url" type="url"
+                        placeholder="http://127.0.0.1:9090" required>
+                    <div class="form-text">
+                        Matches <code>experimental.clash_api.external_controller</code> in the sing-box config
+                        (with <code>http://</code> prefix).
+                    </div>
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label" for="set-clash_api_secret">Clash API secret</label>
+                    <input class="form-control" id="set-clash_api_secret" name="clash_api_secret" type="password"
+                        placeholder="optional" autocomplete="off">
+                    <div class="form-text">Matches <code>experimental.clash_api.secret</code> (sent as Bearer token).</div>
+                </div>
+            </div>
+
+            <h2 class="h6 text-uppercase text-body-secondary">Stalled connection detection</h2>
+            <div class="row g-3 mb-4">
+                <div class="col-md-6">
+                    <label class="form-label" for="set-stalled_min_age">Minimum connection age (seconds)</label>
+                    <input class="form-control" id="set-stalled_min_age" name="stalled_min_age" type="number" min="0"
+                        step="1" required>
+                    <div class="form-text">A direct connection must be open at least this long to be suggested.</div>
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label" for="set-stalled_max_bytes">Maximum transferred bytes (↑ + ↓)</label>
+                    <input class="form-control" id="set-stalled_max_bytes" name="stalled_max_bytes" type="number" min="0"
+                        step="1" required>
+                    <div class="form-text">0 means strictly zero bytes; 1024 means "practically nothing".</div>
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label" for="set-direct_outbound_tag">Direct outbound tag</label>
+                    <input class="form-control" id="set-direct_outbound_tag" name="direct_outbound_tag" type="text"
+                        placeholder="direct" required>
+                    <div class="form-text">Tag of the direct outbound in the sing-box config (used for chains and routing).</div>
+                </div>
+            </div>
+
+            <h2 class="h6 text-uppercase text-body-secondary">Exclude config &amp; reload</h2>
+            <div class="row g-3">
+                <div class="col-md-6">
+                    <label class="form-label" for="set-singbox_config_path">sing-box config path</label>
+                    <input class="form-control" id="set-singbox_config_path" name="singbox_config_path" type="text"
+                        placeholder="/etc/sing-box/config.json">
+                    <div class="form-text">
+                        Optional. Enables the "Wire into sing-box config" button (a <code>.bak</code> backup is created).
+                    </div>
+                </div>
+                <div class="col-md-6">
+                    <label class="form-label" for="set-exclude_rule_set_tag">Exclude rule-set tag</label>
+                    <input class="form-control" id="set-exclude_rule_set_tag" name="exclude_rule_set_tag" type="text"
+                        placeholder="exclude-direct" required>
+                    <div class="form-text">Tag used in <code>route.rule_set</code> and in the direct route rule.</div>
+                </div>
+                <div class="col-12">
+                    <label class="form-label" for="set-reload_command">Reload command</label>
+                    <input class="form-control font-monospace" id="set-reload_command" name="reload_command" type="text"
+                        placeholder="systemctl restart sing-box">
+                    <div class="form-text">
+                        Executed by the "Reload sing-box" button. Examples: <code>systemctl reload sing-box</code>,
+                        <code>systemctl restart sing-box</code>, <code>kill -HUP $(pidof sing-box)</code>.
+                        On Linux, if left empty, systemd/pkill auto-detection is attempted.
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="card-footer d-flex justify-content-end gap-2">
+            <button class="btn btn-primary" type="submit" id="settings-save-btn">
+                <i class="bi bi-floppy-fill"></i> Save settings
+            </button>
+        </div>
+    </form>
+</div>
+{% endblock %}
