@@ -2,3 +2,4 @@ flask>=3.0
 requests>=2.31
 filelock>=3.13
 tldextract>=5.1
+hjson>=3.1

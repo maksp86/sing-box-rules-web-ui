@@ -389,6 +389,46 @@ def test_exclude_wiring_reports_rule_not_first(app_bundle):
     assert fixed["wiring"]["wired"] is True
 
 
+def test_exclude_wiring_with_commented_config(app_bundle):
+    client = app_bundle["client"]
+    config_path: Path = app_bundle["config_path"]
+    commented = (
+        '{\n'
+        '  // comment\n'
+        '  "outbounds": [{ "type": "direct", "tag": "direct" }],\n'
+        '  #      "auto_redirect": true,\n'
+        '  "route": {\n'
+        '    "rules": [\n'
+        '      { "domain": ["keep.example"], "outbound": "proxy" }, // keep\n'
+        '    ],\n'
+        '  },\n'
+        '}\n'
+    )
+    config_path.write_text(commented, encoding="utf-8")
+
+    state = client.get("/api/state").get_json()
+    assert state["exclude_wiring"]["error"] is False
+    assert state["exclude_wiring"]["has_comments"] is True
+
+    refused = client.post("/api/exclude/apply")
+    assert refused.status_code == 400
+    assert "comments" in refused.get_json()["error"].lower()
+    assert config_path.read_text(encoding="utf-8") == commented
+
+    confirmed = client.post("/api/exclude/apply", json={"allow_comment_loss": True})
+    assert confirmed.status_code == 200
+    body = confirmed.get_json()
+    assert body["changed"] is True
+    assert body["has_comments"] is True
+    assert body["wiring"]["wired"] is True
+    rewritten = json.loads(config_path.read_text(encoding="utf-8"))
+    assert rewritten["route"]["rules"][0] == {
+        "rule_set": ["exclude-direct"],
+        "outbound": "direct",
+    }
+    assert Path(body["backup_path"]).read_text(encoding="utf-8") == commented
+
+
 def test_settings_update_and_thresholds(app_bundle):
     client = app_bundle["client"]
     fake = app_bundle["fake_clash"]

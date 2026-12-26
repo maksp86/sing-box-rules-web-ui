@@ -296,8 +296,10 @@
                 text.innerHTML = '<i class="bi bi-info-circle me-1"></i>Set the sing-box config path in Settings to wire this rule-set automatically, or copy the route snippet.';
                 applyBtn.classList.add('d-none');
             } else {
-                text.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i>${esc(wiring.message || 'Not wired yet')}. ` +
-                    'You can wire it automatically (a <code>.bak</code> backup is created).';
+                const commentNote = wiring.has_comments
+                    ? ' Config contains comments/JSONC: automatic wiring rewrites it as plain JSON without comments (a <code>.bak</code> backup is created).'
+                    : ' You can wire it automatically (a <code>.bak</code> backup is created).';
+                text.innerHTML = `<i class="bi bi-exclamation-triangle-fill me-1"></i>${esc(wiring.message || 'Not wired yet')}. ` + commentNote;
                 applyBtn.classList.remove('d-none');
             }
         }
@@ -558,15 +560,20 @@
 
         $('#apply-exclude-btn').addEventListener('click', async (event) => {
             const wiring = state.data.exclude_wiring || {};
-            const ok = window.confirm(
-                `Insert rule_set '${wiring.tag}' and a first direct route rule into:\n${wiring.config_path}\n\n` +
-                'A backup will be saved next to the config as .bak. Continue?'
-            );
+            let confirmText = `Insert rule_set '${wiring.tag}' and a first direct route rule into:\n${wiring.config_path}\n\n`;
+            if (wiring.has_comments) {
+                confirmText += 'Warning: the config contains comments or trailing commas. It will be rewritten as plain JSON without comments.\n';
+            }
+            confirmText += 'A backup will be saved next to the config as .bak. Continue?';
+            const ok = window.confirm(confirmText);
             if (!ok) return;
             const btn = event.currentTarget;
             btn.disabled = true;
             try {
-                const res = await api('/api/exclude/apply', { method: 'POST' });
+                const res = await api('/api/exclude/apply', {
+                    method: 'POST',
+                    body: { allow_comment_loss: !!wiring.has_comments },
+                });
                 toast(res.changed ? 'sing-box config updated' : 'sing-box config is already wired', 'success');
                 if (res.changed) {
                     const lines = [

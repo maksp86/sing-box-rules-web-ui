@@ -385,11 +385,13 @@ def create_app(
             raise ValidationError(
                 "sing-box config path is not set. Configure it in Settings first."
             )
+        data = payload()
         result = apply_exclude_wiring(
             settings.singbox_config_path,
             settings.exclude_file,
             settings.exclude_rule_set_tag,
             settings.direct_outbound_tag,
+            allow_comment_loss=bool(data.get("allow_comment_loss")),
         )
         result["ok"] = True
         return jsonify(result)
